@@ -319,6 +319,7 @@ struct sc8989x_chip {
 	struct regmap_field *rmap_fields[F_MAX_FIELDS];
 
 	struct charger_device *chg_dev;
+	struct regulator_dev *otg_rdev;
 	struct delayed_work icl_step_dwork;
 	struct delayed_work chg_enable_dwork;
 	bool stopping;
@@ -1573,6 +1574,61 @@ static int sc8989x_set_otg(struct charger_device *chg_dev, bool enable)
 	return ret;
 }
 
+static int sc8989x_vbus_enable(struct regulator_dev *rdev)
+{
+	struct sc8989x_chip *sc = rdev_get_drvdata(rdev);
+
+	return sc8989x_set_otg(sc->chg_dev, true);
+}
+
+static int sc8989x_vbus_disable(struct regulator_dev *rdev)
+{
+	struct sc8989x_chip *sc = rdev_get_drvdata(rdev);
+
+	return sc8989x_set_otg(sc->chg_dev, false);
+}
+
+static int sc8989x_vbus_is_enabled(struct regulator_dev *rdev)
+{
+	struct sc8989x_chip *sc = rdev_get_drvdata(rdev);
+	int reg_val = 0;
+
+	sc8989x_field_read(sc, OTG_CFG, &reg_val);
+	return !!reg_val;
+}
+
+static const struct regulator_ops sc8989x_vbus_ops = {
+	.enable = sc8989x_vbus_enable,
+	.disable = sc8989x_vbus_disable,
+	.is_enabled = sc8989x_vbus_is_enabled,
+};
+
+static const struct regulator_desc sc8989x_otg_rdesc = {
+	.of_match = "sc8989x,otg-vbus",
+	.name = "usb-otg-vbus",
+	.ops = &sc8989x_vbus_ops,
+	.owner = THIS_MODULE,
+	.type = REGULATOR_VOLTAGE,
+	.fixed_uV = 5000000,
+	.n_voltages = 1,
+};
+
+static int sc8989x_vbus_regulator_register(struct sc8989x_chip *sc)
+{
+	struct regulator_config config = {};
+
+	config.dev = sc->dev;
+	config.driver_data = sc;
+	sc->otg_rdev = devm_regulator_register(sc->dev, &sc8989x_otg_rdesc,
+					       &config);
+	if (IS_ERR(sc->otg_rdev)) {
+		dev_err(sc->dev, "register otg regulator failed (%ld)\n",
+			PTR_ERR(sc->otg_rdev));
+		return PTR_ERR(sc->otg_rdev);
+	}
+	return 0;
+}
+
 static int sc8989x_set_safety_timer(struct charger_device *chg_dev, bool enable)
 {
 	struct sc8989x_chip *sc = dev_get_drvdata(&chg_dev->dev);
@@ -2556,6 +2612,9 @@ static int sc8989x_charger_probe(struct i2c_client *client)
 	if (IS_ERR(sc->chg_dev))
 		return PTR_ERR(sc->chg_dev);
 	ret = devm_add_action_or_reset(sc->dev, sc8989x_stop, sc);
+	if (ret)
+		return ret;
+	ret = sc8989x_vbus_regulator_register(sc);
 	if (ret)
 		return ret;
 	ret = sc8989x_register_interrupt(sc);
